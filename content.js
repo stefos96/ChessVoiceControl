@@ -20,43 +20,39 @@ let chessGame = null; // Placeholder for the chess game object
 
 let hudElement = null;
 
-const chessGrammar = [
-    "a", "b", "c", "d", "e", "f", "g", "h",
-    "one", "two", "three", "four", "five", "six", "seven", "eight",
-    "1", "2", "3", "4", "5", "6", "7", "8",
-    "pawn", "knight", "bishop", "rook", "queen", "king", "horse",
-    "takes", "capture", "to", "castles", "castle", "kingside", "queenside",
-    "side",
-    "short", "long", "promote", "take back", "takeback",
-    "yes", "no", "confirm", "cancel", "[unk]" // [unk] handles unknown noise
-];
-
-const numberMap = {
-    "one": "1", "won": "1",
-    "two": "2", "too": "2", "to": "2",
-    "three": "3", "tree": "3",
-    "four": "4", "for": "4",
-    "five": "5",
-    "six": "6", "sex": "6",
-    "seven": "7",
-    "eight": "8", "ate": "8"
-};
-
-const alphaMap = {
-    "alpha": "a", "bravo": "b", "charlie": "c", "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g", "hotel": "h",
-    "see": "c", "sea": "c", "be": "b", "bee": "b", "day": "d", "do": "d"
-};
+const languages = vocalChessLanguages();
+let language = 'en';
+let lang = languages.en;
 
 // content.js (MAIN)
 let settings = {autoConfirm: false, enableTTS: true, enableVoice: true, autoNextPuzzle: false, selectedMicrophoneId: ''};
 let voskStream = null;
 let voskAudioContext = null;
 let voskRecognizer = null;
-let lastMicrophoneDeviceId = null;
+let boardReady = false;
+let voiceEnabled = true;
+let lastMicrophoneDeviceId = '';
+let generation = 0;
+let activeModel = null;
+let loadingModel = null;
+const onDemand = typeof loadChessModel === 'function';
 
 // 1. Setup the listener first
 window.addEventListener('CHESS_VOICE_SETTINGS', (event) => {
     const newSettings = event.detail;
+    const changedLanguage = Object.hasOwn(languages, newSettings.language) && newSettings.language !== language;
+    if (changedLanguage) {
+        language = newSettings.language;
+        lang = languages[language];
+        pendingMove = null;
+        isAwaitingConfirmation = false;
+        synth.cancel();
+        modelStatus = lang.status.loading;
+        modelProgress = null;
+        downloadNotice?.remove();
+    }
+    if (newSettings.voices) settings.voices = newSettings.voices;
+    if (changedLanguage || newSettings.voices) loadBestVoice();
     if (newSettings.autoConfirm !== undefined) settings.autoConfirm = newSettings.autoConfirm;
     if (newSettings.enableTTS !== undefined) settings.enableTTS = newSettings.enableTTS;
     if (newSettings.autoNextPuzzle !== undefined) settings.autoNextPuzzle = newSettings.autoNextPuzzle;
@@ -72,21 +68,16 @@ window.addEventListener('CHESS_VOICE_SETTINGS', (event) => {
     }
 
     if (newSettings.selectedMicrophoneId !== undefined) {
-        const newDeviceId = newSettings.selectedMicrophoneId;
-        settings.selectedMicrophoneId = newDeviceId;
-        console.log("🎤 Microphone device changed from:", lastMicrophoneDeviceId, "to:", newDeviceId);
-        
-        // Check if device actually changed
-        if (lastMicrophoneDeviceId !== newDeviceId) {
-            lastMicrophoneDeviceId = newDeviceId;
-            // Restart vosk with the new device
-            if (settings.enableVoice && voskRecognizer) {
-                console.log('🔄 Restarting Vosk with new device...');
-                restartVosk();
-            } else {
-                console.log('⚠️ Cannot restart Vosk yet - enableVoice:', settings.enableVoice, 'voskRecognizer:', !!voskRecognizer);
-            }
-        }
+        settings.selectedMicrophoneId = newSettings.selectedMicrophoneId;
+    }
+    const changed = voiceEnabled !== settings.enableVoice ||
+        lastMicrophoneDeviceId !== settings.selectedMicrophoneId;
+    voiceEnabled = settings.enableVoice;
+    lastMicrophoneDeviceId = settings.selectedMicrophoneId;
+    if ((changed || changedLanguage) && boardReady) restartVosk();
+    if (changedLanguage && settingsPopupElement) {
+        settingsPopupElement.remove();
+        createSettingsPopup();
     }
 });
 
@@ -104,20 +95,41 @@ setTimeout(() => {
 
 // 1. VOICE SYNTHESIS SETUP
 function loadBestVoice() {
-    const voices = window.speechSynthesis.getVoices();
-    selectedVoice = voices.find(v => v.name === 'Google US English') ||
-        voices.find(v => v.name.includes('Natural')) ||
-        voices.find(v => v.lang === 'en-US');
+    // Web Speech exposes names and locales, but no quality rating.
+    function priority(voice) {
+        if (voice.name === 'Google US English') return 4;
+        if (/\b(natural|neural|premium)\b/i.test(voice.name)) return 3;
+        if (/^Google /i.test(voice.name)) return 2;
+        if (/\benhanced\b/i.test(voice.name)) return 1;
+        return 0;
+    }
+
+    const voices = synth.getVoices()
+        .filter(v => v.lang.toLowerCase().split(/[-_]/)[0] === language && priority(v))
+        .sort((a, b) => priority(b) - priority(a) ||
+            Number(b.lang === lang.locale) - Number(a.lang === lang.locale));
+    selectedVoice = voices.find(v => v.voiceURI === settings.voices?.[language]) || voices[0];
+
+    const picker = document.getElementById('playbackVoice');
+    if (!picker) return;
+    picker.disabled = !selectedVoice;
+    document.getElementById('previewVoice').disabled = !selectedVoice;
+    const automatic = voices.length ? lang.auto + ' · ' + voices[0].name : lang.missing;
+    picker.replaceChildren(new Option(automatic, ''));
+    for (const voice of voices) picker.add(new Option(voice.name + ' (' + voice.lang + ')', voice.voiceURI));
+    picker.value = selectedVoice && selectedVoice.voiceURI === settings.voices?.[language]
+        ? selectedVoice.voiceURI : '';
 }
 
-window.speechSynthesis.onvoiceschanged = loadBestVoice;
+synth.addEventListener('voiceschanged', loadBestVoice);
 loadBestVoice();
 
-function speak(text) {
-    if (settings.enableTTS) {
+function speak(text, preview = false) {
+    if (selectedVoice && (settings.enableTTS || preview)) {
         if (synth.speaking) synth.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
-        if (selectedVoice) utterance.voice = selectedVoice;
+        utterance.lang = selectedVoice.lang;
+        utterance.voice = selectedVoice;
         utterance.rate = 1.1;
         synth.speak(utterance);
     }
@@ -153,7 +165,7 @@ function updateBoard() {
 function requestTakeback() {
     // Human games can also expose a takeback button. Only use the bot page.
     if (!/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?play\/computer\/?$/i.test(window.location.pathname)) {
-        updateHUD("Takeback is only available against bots.", "error");
+        updateHUD(lang.bot, "error");
         return;
     }
 
@@ -166,14 +178,14 @@ function requestTakeback() {
             && el.getClientRects().length && !el.matches(':disabled, [aria-disabled="true"]');
     });
     if (!button) {
-        updateHUD("Takeback unavailable.", "error");
+        updateHUD(lang.unavailable, "error");
         return;
     }
 
     pendingMove = null;
     isAwaitingConfirmation = false;
     button.click();
-    updateHUD("Takeback requested.", "success");
+    updateHUD(lang.undone, "success");
 }
 
 function handleVoiceCommand(text) {
@@ -181,29 +193,28 @@ function handleVoiceCommand(text) {
     if (!settings.enableVoice) return;
 
     const lowerText = text.toLowerCase().trim();
-    updateHUD(`${lowerText}`, 'success');
 
-    if (/^take\s*back$/.test(lowerText)) {
+    if (matchesCommand(lowerText, lang.undo)) {
         requestTakeback();
         return;
     }
 
     // --- State: Confirmation ---
     if (isAwaitingConfirmation) {
-        if (lowerText.includes("yes") || lowerText.includes("confirm")) {
+        if (matchesCommand(lowerText, lang.yes)) {
             // 1. Execute the logical move
             chessGame.move({...pendingMove, userGenerated: true});
             chessGame.moveForward();
 
-            updateHUD("Move Confirmed!", 'success');
+            updateHUD(lang.confirmed, 'success');
 
-            speak("Confirmed.");
+            speak(lang.confirmed);
             isAwaitingConfirmation = false;
             pendingMove = null;
-        } else if (lowerText.includes("no") || lowerText.includes("cancel")) {
-            speak("Cancelled.");
+        } else if (matchesCommand(lowerText, lang.no)) {
+            speak(lang.cancelled);
 
-            updateHUD("Move Cancelled.", 'error');
+            updateHUD(lang.cancelled, 'error');
 
             isAwaitingConfirmation = false;
             pendingMove = null;
@@ -212,42 +223,37 @@ function handleVoiceCommand(text) {
     }
 
     // --- NEW: Castling Logic ---
-    if (lowerText.includes("castle") || lowerText.includes("castles")) {
-        const isQueenside = lowerText.includes("queenside") || lowerText.includes("long");
-        const isKingside = lowerText.includes("kingside")
-            || (lowerText.includes("king") && lowerText.includes("side")) || lowerText.includes("short");
-
+    const isQueenside = matchesCommand(lowerText, lang.long);
+    const isKingside = matchesCommand(lowerText, lang.short);
+    if (isQueenside || isKingside) {
         const legalMoves = chessGame.getLegalMoves();
         // O-O is Kingside, O-O-O is Queenside
         const castleMove = legalMoves.find(m =>
-            (isQueenside && m.san === "O-O-O") ||
-            (isKingside && m.san === "O-O")
+            (isQueenside && /^O-O-O[+#]?$/.test(m.san)) ||
+            (isKingside && /^O-O[+#]?$/.test(m.san))
         );
 
         if (castleMove) {
+            updateHUD(isQueenside ? lang.long[0] : lang.short[0], 'success');
             if (settings.autoConfirm) {
                 chessGame.move({...castleMove, userGenerated: true});
             } else {
                 pendingMove = castleMove;
                 isAwaitingConfirmation = true;
-                speak(`Castle ${isQueenside ? "queenside" : "kingside"}?`);
+                speak((isQueenside ? lang.long[0] : lang.short[0]) + '?');
             }
 
             return; // Exit so we don't run normal parsing
         } else {
-            speak("Castling is not legal in this position.");
+            speak(lang.illegal);
             return;
         }
     }
 
     // --- State: Parsing New Move ---
-    const parsed = parseVoiceMove(text);
+    const parsed = parseVoiceMove(text, lang);
     if (!parsed) return;
 
-    updateHUD(`${parsed?.fromFile + getPieceName(parsed.piece)} to ${parsed.targetSquare} ${parsed.promotion != null ? parsed.promotion : ''}`, 'success');
-
-    // Get legal moves from Chess.com's engine
-    // (Ensure your 'game' object/controller is accessible here)
     const legalMoves = chessGame.getLegalMoves();
 
     const matches = legalMoves.filter(m => {
@@ -265,7 +271,9 @@ function handleVoiceCommand(text) {
         return matchTarget && matchPiece && matchPromotion && matchSource;
     });
 
-    const moveStr = `${parsed.fromSquare || parsed.fromFile || ""} ${getPieceName(parsed.piece)} to ${parsed.targetSquare}`;
+    const origin = parsed.fromSquare ? lang.from + ' ' + spokenSquare(parsed.fromSquare, lang) : parsed.fromFile;
+    const moveStr = [lang.pieces[parsed.piece], origin,
+        lang.to, spokenSquare(parsed.targetSquare, lang), lang.pieces[parsed.promotion]].filter(Boolean).join(' ');
 
     if (matches.length === 1) {
         pendingMove = matches[0];
@@ -273,64 +281,73 @@ function handleVoiceCommand(text) {
         if (settings.autoConfirm) {
             chessGame.move({...pendingMove, userGenerated: true});
             chessGame.moveForward();
-            speak("Moving.");
-            updateHUD(`Moving: ${moveStr}`, 'success');
+            speak(lang.moved);
+            updateHUD(moveStr, 'success');
         } else {
             isAwaitingConfirmation = true;
-            updateHUD(`Confirm: ${moveStr}?`, 'parsing');
-            speak(`Move ${getPieceName(parsed.piece)} to ${parsed.targetSquare}?`);
+            updateHUD(moveStr + '?', 'parsing');
+            speak(moveStr + '?');
         }
     } else if (matches.length > 1) {
-        updateHUD("Ambiguous: Multiple pieces can move there!", 'error');
-        speak("Two of your pieces can move there. Please specify which one, for example, say Rook h 1 to g 1.");
+        const options = matches.map(move => sourceCommand(parsed.piece, move.from, parsed.targetSquare, lang, parsed.promotion));
+        updateHUD(options.join(' / '), 'error');
+        speak(lang.ambiguous + ' ' + options.join('. '));
     } else {
-        updateHUD("Illegal Move", 'error');
+        updateHUD(lang.illegal, 'error');
     }
 }
 
 async function initVosk() {
+    const run = ++generation;
+    if (!settings.enableVoice) return updateModelStatus(lang.status.off);
     const basePath = document.documentElement.getAttribute('data-ext-path');
-    if (!basePath) return;
+    if (!basePath) return updateModelStatus(lang.status.error);
+    updateModelStatus(lang.status.loading);
 
     const script = document.createElement('script');
     script.src = basePath + "lib/vosk.js";
-    document.head.appendChild(script);
+    script.onerror = () => run === generation && updateModelStatus(lang.status.error);
 
     script.onload = async () => {
+        if (run !== generation) return;
+        let failure = lang.status.error;
         try {
-            const modelPath = basePath + "models/vosk-model-small-en-us-0.15.zip";
+            const modelPath = basePath + "models/vosk-model-small-" + lang.model + ".zip";
             console.log("🛠️ Loading Vosk Model...");
 
-            const model = await Vosk.createModel(modelPath);
+            let model;
+            if (typeof loadChessModel === 'function') {
+                loadingModel = new AbortController();
+                model = await loadChessModel(modelPath, basePath, language, lang,
+                    (status, progress) => {
+                        if (run === generation) updateModelStatus(status, progress);
+                    }, loadingModel.signal);
+                if (run === generation) loadingModel = null;
+            } else {
+                model = await Vosk.createModel(modelPath);
+            }
+            if (run !== generation) return model.terminate();
+            activeModel = model;
             // 0.0.8 requires the sample rate (16000) here
-            voskRecognizer = new model.KaldiRecognizer(16000, JSON.stringify(chessGrammar));
+            voskRecognizer = new model.KaldiRecognizer(16000, JSON.stringify(voiceGrammar(lang)));
 
             // 1. Get the Microphone - use selected device
             const audioConstraints = {
                 echoCancellation: true,
                 noiseSuppression: true,
+                autoGainControl: true,
                 channelCount: 1,
                 sampleRate: 16000,
             };
 
-            // Use the selected device ID
+            failure = lang.status.mic;
             if (settings.selectedMicrophoneId) {
                 audioConstraints.deviceId = { exact: settings.selectedMicrophoneId };
-                console.log("🎤 Using microphone device ID:", settings.selectedMicrophoneId);
-            } else {
-                console.error("❌ No microphone device selected");
-                throw new Error("No microphone device selected");
             }
-
-            try {
-                voskStream = await navigator.mediaDevices.getUserMedia({
-                    audio: audioConstraints,
-                });
-                console.log("✅ Stream acquired successfully from device:", settings.selectedMicrophoneId);
-            } catch (err) {
-                console.error("❌ Failed to get media stream with device:", settings.selectedMicrophoneId, err);
-                throw err;
-            }
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+            if (run !== generation) return stream.getTracks().forEach(track => track.stop());
+            voskStream = stream;
+            failure = lang.status.audio;
 
             // 2. Setup the Audio Context
             // We force 16000Hz to match the Vosk model's requirement
@@ -342,6 +359,7 @@ async function initVosk() {
             const recognizerNode = voskAudioContext.createScriptProcessor(4096, 1, 1);
 
             recognizerNode.onaudioprocess = (event) => {
+                if (run !== generation) return;
                 try {
                     // Send the audio buffer directly to the recognizer
                     voskRecognizer.acceptWaveform(event.inputBuffer);
@@ -357,49 +375,50 @@ async function initVosk() {
 
             // 5. Handle Recognition Results
             voskRecognizer.on("result", (message) => {
-                if (message.result && message.result.text) {
+                if (run === generation && message.result && message.result.text) {
                     handleVoiceCommand(message.result.text);
                 }
             });
 
             if (settings.enableVoice) {
                 console.log("✅ Vosk 0.0.8 is LIVE and listening!");
-                updateHUD("System Live - Listening...", 'success');
-                updateModelStatus('Ready');
-                speak("Voice system ready.");
+                updateHUD(lang.ready, 'success');
+                updateModelStatus(lang.status.ready);
+                if (document.getElementById('microphoneSelect')) loadAudioDevicesToPopup();
+                speak(lang.ready);
             }
         } catch (err) {
+            if (run !== generation) return;
+            stopVosk();
             console.error("Vosk Initialization Error:", err);
-            updateModelStatus('Error');
-            // If you still get 'Failed to fetch', use the Blob/Base64 trick from earlier
+            if (err?.name === 'NotAllowedError') failure = lang.status.permission;
+            if (err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError') {
+                failure = lang.status.mic;
+            }
+            if (failure === lang.status.error && err?.message) failure += ' ' + err.message;
+            updateModelStatus(failure, {failed:true});
         }
     };
+    if (window.Vosk) await script.onload();
+    else document.head.appendChild(script);
+}
+
+function stopVosk() {
+    loadingModel?.abort();
+    loadingModel = null;
+    generation++;
+    voskStream?.getTracks().forEach(track => track.stop());
+    voskStream = null;
+    voskAudioContext?.close();
+    voskAudioContext = null;
+    voskRecognizer = null;
+    activeModel?.terminate();
+    activeModel = null;
 }
 
 function restartVosk() {
-    try {
-        console.log('🛑 Stopping Vosk...');
-        // Stop the current stream
-        if (voskStream) {
-            voskStream.getTracks().forEach(track => {
-                console.log('Stopping track:', track.kind, track.label);
-                track.stop();
-            });
-            voskStream = null;
-        }
-        // Close the audio context
-        if (voskAudioContext) {
-            voskAudioContext.close();
-            voskAudioContext = null;
-        }
-        voskRecognizer = null;
-        console.log('✅ Vosk stopped. Reinitializing...');
-        // Reinitialize with the new device
-        initVosk();
-    } catch (err) {
-        console.error("Error restarting Vosk:", err);
-        updateModelStatus('Error');
-    }
+    stopVosk();
+    initVosk();
 }
 
 // Helper for detecting if we're in a puzzle
@@ -435,7 +454,7 @@ const initInterval = setInterval(() => {
             updateBoard();
             // Handle TTS for opponent/own moves
             if (event?.data?.move?.san) {
-                speak(translateMoveToSpeech(event.data.move.san));
+                speak(translateMoveToSpeech(event.data.move.san, lang));
             }
 
             // Auto-advance to next puzzle if enabled and puzzle is finished
@@ -458,130 +477,11 @@ const initInterval = setInterval(() => {
         });
 
         updateBoard();
-        initVosk(); // Start Vosk instead of the native API
+        boardReady = true;
+        initVosk();
         clearInterval(initInterval);
     }
 }, 1000);
-
-// Helper for TTS
-function translateMoveToSpeech(san) {
-    const pieceNames = {'N': 'Knight', 'B': 'Bishop', 'R': 'Rook', 'Q': 'Queen', 'K': 'King'};
-    if (san === 'O-O') return "Castles kingside";
-    if (san === 'O-O-O') return "Castles queenside";
-
-    let speech = "";
-    if (pieceNames[san[0]]) {
-        speech += pieceNames[san[0]] + " ";
-        san = san.substring(1);
-    }
-    if (san.includes('x')) {
-        speech += "takes ";
-        san = san.split('x')[1];
-    }
-    speech += san.replace(/[+#]/g, "");
-    return speech;
-}
-
-function parseVoiceMove(text) {
-    let raw = text.toLowerCase().trim();
-
-    // 1. Map words to numbers/letters
-    Object.keys(numberMap).forEach(word => {
-        raw = raw.replace(new RegExp(`\\b${word}\\b`, 'g'), numberMap[word]);
-    });
-    Object.keys(alphaMap).forEach(word => {
-        raw = raw.replace(new RegExp(`\\b${word}\\b`, 'g'), alphaMap[word]);
-    });
-
-    const isPromotion = raw.includes("promote");
-
-    // 2. Cleanup noise but keep letters/numbers together
-    let condensed = raw.replace(/\b(move|the|to|piece|square|takes|castle|castles|promote)\b/g, "");
-    condensed = condensed.replace(/\s+/g, "");
-
-    // If we see an '8' followed by a number (e.g., '83'),
-    // it's actually the H-file (e.g., 'h3').
-    condensed = condensed.replace(/8(?=[1-8])/g, 'h');
-    condensed = condensed.replaceAll(" ", "");
-
-    // 3. Coordinate Extraction (e.g., "a8", "b1b4")
-    // We do this BEFORE the H-fix to protect valid ranks like a8
-    const coordMatches = condensed.match(/[a-h][1-8]/g);
-
-    let fromSquare = null;
-    let targetSquare = null;
-
-    if (coordMatches && coordMatches.length >= 2) {
-        fromSquare = coordMatches[0];
-        targetSquare = coordMatches[1];
-    } else if (coordMatches && coordMatches.length === 1) {
-        targetSquare = coordMatches[0];
-    }
-
-    let fromFile = "";
-    if (!fromSquare) {
-        // Look for a standalone file letter for disambiguation (e.g., "a pawn to a8")
-        const fileMatch = raw.match(/\b([a-h])\b/);
-        if (fileMatch && (!targetSquare || fileMatch[1] !== targetSquare[0])) {
-            fromFile = fileMatch[1];
-        }
-    }
-
-    // 5. Piece Selection
-    let piece = "p"; // Default to pawn
-
-    // CRITICAL FIX: If it's a promotion, the moving piece MUST be a pawn.
-    // We only look for other pieces if 'promote' was NOT said.
-    if (!isPromotion) {
-        if (raw.match(/\b(knight|night|horse)\b/)) piece = "n";
-        else if (raw.includes("bishop")) piece = "b";
-        else if (raw.includes("rook") || raw.includes("tower")) piece = "r";
-        else if (raw.includes("queen")) piece = "q";
-        else if (raw.includes("king")) piece = "k";
-    }
-
-    // 6. Promotion Piece Detection
-    let promotion = null;
-    if (isPromotion) {
-        if (raw.includes("queen")) promotion = "q";
-        else if (raw.includes("knight") || raw.includes("horse")) promotion = "n";
-        else if (raw.includes("rook")) promotion = "r";
-        else if (raw.includes("bishop")) promotion = "b";
-        else promotion = "q"; // Standard default
-    }
-
-    if (!targetSquare) return null;
-
-    return {
-        piece: piece.toLowerCase(),
-        targetSquare: targetSquare.toLowerCase(),
-        fromSquare: fromSquare,
-        fromFile: fromFile,
-        promotion: promotion
-    };
-}
-
-/**
- * Converts chess shorthand (N, B, R, Q, K) to full names.
- * @param {string} symbol - The piece symbol (e.g., 'n', 'N', 'b', or '')
- * @returns {string} The full piece name.
- */
-function getPieceName(symbol) {
-    // 1. Clean the input: lowercase it and take just the first character
-    const char = symbol ? symbol.toLowerCase().trim().charAt(0) : 'p';
-
-    const pieceMap = {
-        'n': 'knight',
-        'b': 'bishop',
-        'r': 'rook',
-        'q': 'queen',
-        'k': 'king',
-        'p': 'pawn'
-    };
-
-    // 2. Return the name, defaulting to 'pawn' if the symbol is empty or unknown
-    return pieceMap[char] || 'pawn';
-}
 
 function createSpeechHUD() {
     hudElement = document.createElement('div');
@@ -617,10 +517,12 @@ function createSpeechHUD() {
         userSelect: 'none',
         cursor: 'grab',
         transform: defaultTransform,
-        whiteSpace: 'nowrap'
+        maxWidth: '90vw',
+        whiteSpace: 'normal'
     });
 
-    hudElement.innerHTML = `<span id="hud-icon">🎤</span> <span id="hud-text">Voice System Ready...</span>`;
+    hudElement.innerHTML = `<span id="hud-icon">🎤</span> <span><span id="hud-text">VocalChess</span>
+        <progress hidden id="hudModelProgress" style="width:100%;height:6px;accent-color:#81b64c"></progress></span>`;
     document.body.appendChild(hudElement);
 
     let isDragging = false;
@@ -696,7 +598,9 @@ createSpeechHUD();
 // ============================================
 
 let settingsPopupElement = null;
-let modelStatus = 'Loading...';
+let modelStatus = lang.status.loading;
+let modelProgress = null;
+let downloadNotice, noticeTimer;
 
 function createSettingsPopup() {
     const overlay = document.createElement('div');
@@ -737,66 +641,68 @@ function createSettingsPopup() {
 
     popup.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
-            <h2 style="color: #81b64c; font-size: 16px; margin: 0; border-bottom: none; padding-bottom: 0;">Vocal Chess Settings</h2>
+            <h2 style="color: #81b64c; font-size: 16px; margin: 0; border-bottom: none; padding-bottom: 0;">VocalChess</h2>
             <button id="chess-voice-close-btn" style="background: none; border: none; color: #81b64c; font-size: 20px; cursor: pointer; padding: 0; width: 30px; height: 30px;">✕</button>
         </div>
 
         <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
-            <div>Auto-Confirm</div>
+            <div>${lang.options[0]}</div>
             <input type="checkbox" id="settingsAutoConfirm" style="cursor: pointer; accent-color: #81b64c; box-shadow: 0 0 7px 4px #262421;">
         </div>
 
         <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
-            <div>Enable TTS</div>
+            <div>${lang.options[1]}</div>
             <input type="checkbox" id="settingsEnableTTS" style="cursor: pointer; accent-color: #81b64c; box-shadow: 0 0 7px 4px #262421;">
         </div>
 
         <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
-            <div>Enable Voice Input</div>
+            <div>${lang.options[2]}</div>
             <input type="checkbox" id="settingsEnableVoice" style="cursor: pointer; accent-color: #81b64c; box-shadow: 0 0 7px 4px #262421;">
         </div>
 
         <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
-            <div>Auto Next Puzzle</div>
+            <div>${lang.options[3]}</div>
             <input type="checkbox" id="settingsAutoNextPuzzle" style="cursor: pointer; accent-color: #81b64c; box-shadow: 0 0 7px 4px #262421;">
         </div>
 
-        <div style="color: #7f7f7f; font-size: 12px; background: #262421c7; padding: 3px; border-radius: 10px;">Automatically next puzzle if correct and redo if it was wrong</div>
-
-        <div style="margin-top: 15px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px;">
-            <span>Microphone Input</span>
+        <div style="margin:15px 0; display:flex; flex-direction:column; gap:6px;">
+            <label for="voiceLanguage">${lang.language}</label>
+            <select id="voiceLanguage" style="width:100%;padding:6px;background:#3b3834;color:white">
+                ${Object.entries(languages).map(([id, item]) =>
+                    `<option value="${id}" ${id === language ? 'selected' : ''}>${item.name}${onDemand && item.size ? ' · ' + lang.firstUse + ' ≤ ' + item.size + ' MB' : ''}</option>`).join('')}
+            </select>
+            <div style="font-size:12px;line-height:1.5;overflow-wrap:anywhere">
+                Vosk (${lang.name}) · <span id="settingsModelStatus" role="status"></span>
+                <progress hidden id="settingsModelProgress" aria-label="${lang.download}" style="width:100%;accent-color:#81b64c"></progress>
+                <button hidden id="retryModel" type="button" style="color:#81b64c;cursor:pointer">${lang.retry}</button>
+            </div>
+            <label for="playbackVoice">${lang.voice}</label>
+            <select id="playbackVoice" style="width:100%; padding:6px; background:#3b3834; color:#bababa; border:1px solid #555;"></select>
+            <button type="button" id="previewVoice" style="align-self:flex-start; color:#81b64c; cursor:pointer">▶ ${lang.preview}</button>
+            <span>${lang.mic}</span>
             <select id="microphoneSelect" style="width: 100%; padding: 6px; background: #3b3834; color: #bababa; border: 1px solid #555; border-radius: 3px; cursor: pointer; font-size: 14px;">
-                <option value="">Loading devices...</option>
+                <option value="">…</option>
             </select>
         </div>
 
         <details style="background: rgb(49 46 43 / 0.55); border-radius: 4px; margin-top: 15px; border: 1px solid #444;">
-            <summary style="padding: 8px; cursor: pointer; color: #81b64c; font-weight: bold; font-size: 13px; outline: none;">Voice Commands Help</summary>
-            <div style="padding: 0 10px 10px 10px; font-size: 12px; line-height: 1.6;">
-                <b style="color: #fff; display: block; margin-top: 8px; border-bottom: 1px solid #444;">Basic Moves</b>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Rook d8", "Knight f3", "e4"</div>
-
-                <b style="color: #fff; display: block; margin-top: 8px; border-bottom: 1px solid #444;">Disambiguation</b>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Rook h 1 to g 1"</div>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Eight rook to g 1"</div>
-
-                <b style="color: #fff; display: block; margin-top: 8px; border-bottom: 1px solid #444;">Castling</b>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Castle kingside" / "Short"</div>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Castle queenside" / "Long"</div>
-
-                <b style="color: #fff; display: block; margin-top: 8px; border-bottom: 1px solid #444;">Promotion</b>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Promote a 8 queen"</div>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Promote b 8 knight"</div>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Promote a 8 (queen automatically)"</div>
-
-                <b style="color: #fff; display: block; margin-top: 8px; border-bottom: 1px solid #444;">Confirmation</b>
-                <div style="padding-left: 4px; color: #d3d3d3;">"Yes", "Confirm", "No", "Cancel"</div>
+            <summary style="padding: 8px; cursor: pointer; color: #81b64c; font-weight: bold; font-size: 13px; outline: none;">${lang.help}</summary>
+            <div style="padding:10px;font-size:13px;line-height:1.7">
+                ${Object.values(lang.pieces).join(' · ')}<br>
+                ${lang.pieces.n} f3 · ${lang.pieces.b} c4 · e4<br>
+                <div style="margin:8px 0;padding:8px;background:#262421;border-radius:4px;line-height:1.5">
+                    <strong style="color:#81b64c">${lang.whichPiece}</strong>
+                    <div style="margin:4px 0">${lang.sourceHelp}</div>
+                    <div>b1 → d2 · “${sourceCommand('n', 'b1', 'd2', lang)}”</div>
+                    <div>f3 → d2 · “${sourceCommand('n', 'f3', 'd2', lang)}”</div>
+                </div>
+                ${lang.short[0]} · ${lang.long[0]}<br>
+                ${lang.promote[0]} a8 ${lang.pieces.q}<br>
+                ${lang.yes.join(' / ')} · ${lang.no.join(' / ')}<br>
+                ${lang.undo[0]}
             </div>
         </details>
 
-        <div style="font-size: 11px; color: #777; border-top: 1px solid #444; padding-top: 8px; margin-top: 15px;">
-            Vosk Model: <span id="settingsModelStatus" style="color:#81b64c;">${modelStatus}</span>
-        </div>
 
         <div style="margin-top: 15px; text-align: center;">
             <a href="https://buymeacoffee.com/stefanoskarakasis" target="_blank" style="text-decoration: none;">
@@ -849,25 +755,16 @@ function loadSettingsToPopup() {
     document.getElementById('settingsEnableVoice').checked = settings.enableVoice !== false;
     document.getElementById('settingsAutoNextPuzzle').checked = settings.autoNextPuzzle || false;
 
+    loadBestVoice();
     // Load audio devices
     loadAudioDevicesToPopup();
 
-    // Update model status
-    const el = document.getElementById('settingsModelStatus');
-    if (el) el.textContent = modelStatus;
+    renderModelStatus();
+    document.getElementById('retryModel').addEventListener('click', restartVosk);
 }
 
 async function loadAudioDevicesToPopup() {
     try {
-        // Request microphone permission to get device labels
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            // Stop the stream immediately - we just needed permission
-            stream.getTracks().forEach(track => track.stop());
-        } catch (err) {
-            console.log('Microphone permission request:', err.message);
-        }
-
         const devices = await navigator.mediaDevices.enumerateDevices();
         const audioInputs = devices.filter(device => device.kind === 'audioinput');
         console.log('🎤 Found audio input devices:', audioInputs.length, audioInputs);
@@ -883,7 +780,7 @@ async function loadAudioDevicesToPopup() {
         micSelect.innerHTML = '';
         
         if (audioInputs.length === 0) {
-            micSelect.innerHTML = '<option value="">No microphones found</option>';
+            micSelect.replaceChildren(new Option(lang.status.mic, ''));
             return;
         }
         
@@ -891,29 +788,32 @@ async function loadAudioDevicesToPopup() {
         audioInputs.forEach((device, index) => {
             const option = document.createElement('option');
             option.value = device.deviceId;
-            option.textContent = device.label || `Microphone ${index + 1}`;
+            option.textContent = device.label || `${lang.mic} ${index + 1}`;
             micSelect.appendChild(option);
         });
         
-        // Select the saved microphone (or first one if none saved)
-        if (settings.selectedMicrophoneId && audioInputs.some(d => d.deviceId === settings.selectedMicrophoneId)) {
-            console.log('🎤 Setting dropdown to saved device:', settings.selectedMicrophoneId);
-            micSelect.value = settings.selectedMicrophoneId;
-        } else if (audioInputs.length > 0) {
-            // Default to first device
-            micSelect.value = audioInputs[0].deviceId;
-            console.log('🎤 No saved device, selecting first device:', audioInputs[0].deviceId);
+        micSelect.prepend(new Option(lang.auto, ''));
+        const saved = settings.selectedMicrophoneId;
+        if (saved && !audioInputs.some(d => d.deviceId === saved)) {
+            micSelect.add(new Option(lang.status.mic, saved));
         }
+        micSelect.value = saved;
     } catch (error) {
         console.error('Error enumerating audio devices:', error);
         const micSelect = document.getElementById('microphoneSelect');
         if (micSelect) {
-            micSelect.innerHTML = '<option value="">Error loading devices</option>';
+            micSelect.replaceChildren(new Option(lang.status.mic, ''));
         }
     }
 }
 
 function bindSettingsCheckboxes() {
+    document.getElementById('previewVoice').addEventListener('click', () =>
+        speak(translateMoveToSpeech('Nf3', lang), true));
+    document.getElementById('playbackVoice').addEventListener('change', event =>
+        saveAndNotify('voices', {...settings.voices, [language]: event.target.value}));
+    document.getElementById('voiceLanguage').addEventListener('change', event =>
+        saveAndNotify('language', event.target.value));
     const autoConfirm = document.getElementById('settingsAutoConfirm');
     const enableTTS = document.getElementById('settingsEnableTTS');
     const enableVoice = document.getElementById('settingsEnableVoice');
@@ -946,16 +846,67 @@ function saveAndNotify(key, value) {
         detail: { key: key, value: value }
     }));
 
+    // The release downloader validates the saved language. Wait for the
+    // storage change relay before starting a new model on this device.
+    if (key === 'language' && onDemand) return;
+
     // 3. Fire your existing handler to immediately toggle UI states (like HUD visibility)
     window.dispatchEvent(new CustomEvent('CHESS_VOICE_SETTINGS', {
         detail: { [key]: value }
     }));
 }
 
-function updateModelStatus(status) {
+function renderModelStatus() {
+    for (const id of ['hudModelProgress','settingsModelProgress']) {
+        const bar = document.getElementById(id);
+        if (!bar) continue;
+        bar.hidden = modelProgress?.received == null;
+        bar.setAttribute('aria-label', lang.download);
+        if (modelProgress?.total) {
+            bar.max = modelProgress.total;
+            bar.value = modelProgress.received;
+        } else {
+            bar.removeAttribute('value');
+        }
+    }
+    const label = document.getElementById('settingsModelStatus');
+    if (!label) return;
+    label.textContent = modelStatus;
+    label.style.color = modelProgress?.failed ? '#ff938b' : '#a9d879';
+    document.getElementById('retryModel').hidden = !modelProgress?.failed;
+}
+
+function updateModelStatus(status, progress = null) {
+    modelProgress = progress;
     modelStatus = status;
-    const el = document.getElementById('settingsModelStatus');
-    if (el) el.textContent = status;
+    if (progress?.total) {
+        const {received, total} = progress;
+        const mb = bytes => (bytes / 1e6).toFixed(1);
+        modelStatus = received === total ? lang.verify :
+            `${status} ${Math.floor(received * 100 / total)}% · ${mb(received)} / ${mb(total)} MB`;
+    }
+    renderModelStatus();
+
+    // Keep progress visible when the settings panel is closed.
+    if (progress?.received != null) {
+        clearTimeout(noticeTimer);
+        downloadNotice?.remove();
+        updateHUD(modelStatus, 'parsing');
+    } else if (progress?.complete) {
+        updateHUD(status, 'parsing');
+        downloadNotice = document.createElement('div');
+        downloadNotice.setAttribute('role', 'status');
+        downloadNotice.textContent = '✓ ' + lang.name + ' · ' + lang.complete;
+        Object.assign(downloadNotice.style, {
+            position:'fixed', bottom:'24px', left:'50%', transform:'translateX(-50%)',
+            zIndex:'2147483647', padding:'12px 20px', borderRadius:'10px', pointerEvents:'none',
+            background:'#262421', color:'#bde88c', fontSize:'15px', boxShadow:'0 4px 20px #0006'
+        });
+        document.body.appendChild(downloadNotice);
+        noticeTimer = setTimeout(() => downloadNotice.remove(), 5000);
+    } else if (progress?.failed) {
+        updateHUD(status, 'error');
+    }
 }
 
 // Create settings button/icon in HUD area

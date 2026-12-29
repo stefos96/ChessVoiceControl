@@ -9,6 +9,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "host_permissions": ["https://alphacephei.com/*"],
   "permissions": ["audioCapture", "storage", "activeTab"],
   "background": {
     "service_worker": "background.js"
@@ -28,14 +29,14 @@
     },
     {
       "matches": ["https://www.chess.com/*"],
-      "js": ["content.js"],
+      "js": ["model-loader.js", "languages.js", "content.js"],
       "run_at": "document_idle",
       "world": "MAIN"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["lib/vosk.js", "models/vosk-model-small-en-us-0.15.zip"],
+      "resources": ["lib/vosk.js", "models/vosk-model-small-en-us-0.15.zip", "model-download.html"],
       "matches": ["https://www.chess.com/*"]
     }
   ],

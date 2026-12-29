@@ -1,5 +1,5 @@
 # Privacy Policy for VocalChess: Voice Control for Chess.com
-Last Updated: July 2, 2026
+Last Updated: December 29, 2026
 
 ## 1. Introduction
 "VocalChess: Voice Control for Chess.com" ("we," "our," or "the Extension") is committed to protecting your privacy. This Privacy Policy explains how information is handled within the Extension. Because we value transparency and follow the Principle of Least Privilege, our core design ensures that your data—especially your voice—never leaves your local machine.
@@ -33,7 +33,7 @@ To enable hands-free chess control, the Extension requests the following permiss
 Used solely to access your microphone input when you choose to activate voice controls.
 
 ### storage
-Used to store your local preference settings (e.g., custom voice command triggers, language/model configurations) directly in your browser's chrome.storage. This data never leaves your device.
+Used to store your local preference settings (e.g., custom voice command triggers, language/model configurations) directly in your browser's chrome.storage. These preferences use Chrome sync storage and may sync across signed-in devices according to your browser settings.
 
 ### activeTab
 Used to securely interact with the specific Chess.com tab you are actively playing on, ensuring the extension doesn't passively read tabs in the background.
@@ -48,7 +48,9 @@ General orchestration and message passing logic run safely inside the extension'
 The core control script interacts strictly with Chess.com DOM elements on active boards to interpret and visually render overlays or trigger moves. No user data is captured or logged from the underlying website context.
 
 ## 5. Third-Party Services
-The extension is entirely self-contained and does not rely on external services or CDNs. All required libraries (Vosk) and models are bundled directly within the extension.
+The lightweight release bundles the recognition engine and the English speech model. When an optional language is selected and its model is missing from the browser cache, the extension requests a model archive from https://alphacephei.com/vosk/models/. The release requests access to this host for model downloads. The server receives standard network information such as the IP address and requested language model. The request omits cookies and referrer information. The extension verifies the model before extraction.
+
+Microphone audio and game data are not included in model requests. Vosk caches extracted files in browser storage associated with Chess.com. Clearing site data removes this cache. Spoken announcements use the browser's speech synthesis voices, which can include network-based voices. The settings panel also references externally hosted images.
 
 ## 6. Compliance with Chrome Web Store Policies
 This Extension fully complies with the Chrome Web Store User Data Policy, including its Limited Use requirements:
@@ -56,7 +58,7 @@ This Extension fully complies with the Chrome Web Store User Data Policy, includ
 - We only utilize requested permissions to provide the direct user-facing voice functionality of the extension.
 - We do not sell, rent, lease, or monetize your data under any circumstances.
 - We do not utilize your audio inputs or data profiles for marketing, tracking, or profiling.
-- All processing occurs locally on your device with no data transmission to external services.
+- All recognition of microphone audio occurs locally on your device.
 
 ## 7. Changes to This Policy
 We may update this Privacy Policy from time to time to accommodate new features or regulatory requirements. Any updates will be reflected with a revised "Last Updated" date at the top of this document.

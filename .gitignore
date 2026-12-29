@@ -1,1 +1,8 @@
 /.idea/
+
+/dist/
+
+# Only the default offline model belongs in source control.
+/models/*.zip
+!/models/vosk-model-small-en-us-0.15.zip
+/VocalChess*.zip

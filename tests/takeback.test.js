@@ -12,6 +12,7 @@ function run(pathname, phrase, {disabled = false, enabled = true, label = 'Undo'
         click: () => clicks++
     };
     const context = {
+        language: 'en',
         window: {location: {pathname}},
         document: {querySelectorAll: () => [button, {...button}]},
         settings: {enableVoice: enabled},
@@ -19,6 +20,8 @@ function run(pathname, phrase, {disabled = false, enabled = true, label = 'Undo'
         pendingMove: {}, isAwaitingConfirmation: true, phrase
     };
     // Exercise the real dispatcher without starting the browser microphone.
+    vm.runInNewContext(require('node:fs').readFileSync(require.resolve('../languages.js'), 'utf8') +
+        ';var lang = vocalChessLanguages().en;', context);
     vm.runInNewContext(source.slice(source.indexOf('function updateBoard()'),
         source.indexOf('async function initVosk')) + '\nhandleVoiceCommand(phrase)', context);
     assert.equal(context.isAwaitingConfirmation, clicks === 0);
