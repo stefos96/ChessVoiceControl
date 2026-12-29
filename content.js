@@ -27,7 +27,7 @@ const chessGrammar = [
     "pawn", "knight", "bishop", "rook", "queen", "king", "horse",
     "takes", "capture", "to", "castles", "castle", "kingside", "queenside",
     "side",
-    "short", "long", "promote",
+    "short", "long", "promote", "take back", "takeback",
     "yes", "no", "confirm", "cancel", "[unk]" // [unk] handles unknown noise
 ];
 
@@ -150,12 +150,43 @@ function updateBoard() {
 }
 
 // 3. VOSK VOICE COMMAND PROCESSING
+function requestTakeback() {
+    // Human games can also expose a takeback button. Only use the bot page.
+    if (!/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?play\/computer\/?$/i.test(window.location.pathname)) {
+        updateHUD("Takeback is only available against bots.", "error");
+        return;
+    }
+
+    // Let Chess.com handle the bot's reply and enforce the game's undo limits.
+    const button = Array.from(document.querySelectorAll('button, [role="button"]')).find(el => {
+        const labels = ["aria-label", "title", "data-cy", "data-test", "data-tooltip"]
+            .map(attr => el.getAttribute(attr));
+        labels.push(el.textContent);
+        return labels.some(label => /^(?:[\w-]+-)?undo(?:[ -]move)?(?:-button)?$/i.test(label?.trim()))
+            && el.getClientRects().length && !el.matches(':disabled, [aria-disabled="true"]');
+    });
+    if (!button) {
+        updateHUD("Takeback unavailable.", "error");
+        return;
+    }
+
+    pendingMove = null;
+    isAwaitingConfirmation = false;
+    button.click();
+    updateHUD("Takeback requested.", "success");
+}
+
 function handleVoiceCommand(text) {
     // If the user toggled voice off in the popup, stop here.
     if (!settings.enableVoice) return;
 
     const lowerText = text.toLowerCase().trim();
     updateHUD(`${lowerText}`, 'success');
+
+    if (/^take\s*back$/.test(lowerText)) {
+        requestTakeback();
+        return;
+    }
 
     // --- State: Confirmation ---
     if (isAwaitingConfirmation) {
